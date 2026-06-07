@@ -26,7 +26,8 @@ def create_app() -> Flask:
         embeddings_model=EMBEDDING_MODEL,
         retrieval_k=5,
     )
-    vector_store.add_documents(docs, [str(i) for i in range(len(docs))])
+    if (len(docs) > 0):
+        vector_store.add_documents(docs, [str(i) for i in range(len(docs))])
 
     # Inject service instances into tools before agent is created
     init_tools(search_service=SearchService(), vector_store=vector_store)

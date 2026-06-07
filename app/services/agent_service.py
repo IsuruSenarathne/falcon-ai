@@ -10,8 +10,6 @@ from app.models.conversation import MessageStatus
 from app.services.conversation_service import ConversationService
 from app.utils.logger import get_logger
 from app.middleware.middleware import trim_messages, handle_tool_errors
-from langgraph.checkpoint.mysql.pymysql import PyMySQLSaver # type: ignore
-from app.config.pymysql import get_pymysql_conn
 from langchain_core.runnables import RunnableConfig # type: ignore
 
 logger = get_logger(__name__)
@@ -50,15 +48,11 @@ class AgentService:
         logger.info(f"Initializing AgentService | model={model}")
         llm = ChatOllama(model=model, temperature=temperature, reasoning=True )
 
-        checkpointer = PyMySQLSaver(get_pymysql_conn())
-        checkpointer.setup()
-
         self.agent = create_agent(
             model=llm,
             tools=[web_search, knowledge_base_search],
             response_format=AgentResponse,
             system_prompt=SYSTEM_PROMPT,
-            checkpointer=checkpointer,
             middleware=[trim_messages, handle_tool_errors],
         )
         logger.info("AgentService initialized successfully")
