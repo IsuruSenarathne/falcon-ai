@@ -1,5 +1,7 @@
 """Agent service using LangChain create_agent with tool calling and structured output."""
+import re
 from langchain_core.messages import HumanMessage
+from markdown_it import MarkdownIt
 from pydantic import BaseModel, Field
 from langchain.agents import create_agent
 from langchain_ollama import ChatOllama
@@ -28,13 +30,33 @@ use the requried HTML tags like <p>, <ul><li>, <ol><li>, <table> for formatting 
 always provide the answer in a well formatted HTML output.
 always check for the format of the answer and make sure it is in HTML format.
 Always check if the answer is clean and human can understnd it easily.
+
+Never use Markdown syntax anywhere in the answer — no "|" table pipes, no "**bold**", no "##" headings,
+no "-" or "*" bullet lists. If you are tempted to write a Markdown table, write an HTML <table> instead.
+Example — do NOT write: "| Rank | University |\\n|---|---|\\n| 1 | Melbourne |"
+Instead write: "<table><tr><th>Rank</th><th>University</th></tr><tr><td>1</td><td>Melbourne</td></tr></table>"
 """
+
+_MARKDOWN_SIGNATURE = re.compile(r"(\|.+\|.*\n\s*\|?[-:\s|]+\|)|(\*\*[^*\n]+\*\*)|(^#{1,6}\s)", re.MULTILINE)
+_markdown_renderer = MarkdownIt()
+
+
+def _to_html(text: str) -> str:
+    """Convert to HTML if the model ignored instructions and returned raw Markdown."""
+    if text and _MARKDOWN_SIGNATURE.search(text):
+        logger.warning("Model returned Markdown instead of HTML — converting as a fallback")
+        return _markdown_renderer.render(text)
+    return text
 
 
 class AgentResponse(BaseModel):
     """Structured output returned by the agent."""
     answer: str = Field(
-        description="Answer formatted as HTML. Use <p>, <ul><li>, <ol><li>, <table> tags. For course/module data use a <table>. Never return plain text."
+        description=(
+            "Answer formatted as HTML only. Use <p>, <ul><li>, <ol><li>, <table> tags. "
+            "For course/module data use a <table>. Never return plain text or Markdown "
+            "(no '|' tables, no '**bold**', no '#' headings, no '-'/'*' bullet lists)."
+        )
     )
     reasoning: str = Field(
         description="Brief explanation of how you arrived at the answer."
@@ -85,13 +107,13 @@ class AgentService:
         structured: AgentResponse = result.get("structured_response")
         if structured:
             logger.debug(f"Structured response received | answer_len={len(structured.answer)}")
-            return structured.answer, reasoning
+            return _to_html(structured.answer), reasoning
 
         logger.warning("No structured_response — extracting from messages")
         for msg in reversed(messages):
             content = getattr(msg, "content", "")
             if content and getattr(msg, "type", "") != "tool":
-                answer = content if content.startswith("<") else f"<p>{content}</p>"
+                answer = content if content.startswith("<") else f"<p>{_to_html(content)}</p>"
                 return answer, reasoning
 
         return "<p>No response generated.</p>", reasoning
