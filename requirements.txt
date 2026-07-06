@@ -57,8 +57,10 @@ langchain-community
 langchain-core
 langchain-ollama
 langchain-google-genai
+langchain-tavily
 langchain-text-splitters
 langsmith
+tavily-python
 markdown-it-py==3.0.0
 MarkupSafe==3.0.3
 marshmallow==3.26.2
