@@ -5,4 +5,4 @@ LLM_MAIN_MODEL = "qwen3.5:9b"  # Used for RAG service — must support tool call
 LLM_LIGHT_MODEL = "qwen3.5:9b"  # Used for search and task breakdown
 
 # Embedding Model
-EMBEDDING_MODEL = "mxbai-embed-large"
+EMBEDDING_MODEL = "nomic-embed-text"
