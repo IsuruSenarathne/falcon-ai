@@ -9,14 +9,17 @@ from app.dto.conversation_dto import QueryRequest, QueryResponse
 from app.models.conversation import MessageStatus
 from app.services.conversation_service import ConversationService
 from app.utils.logger import get_logger
-from app.middleware.middleware import trim_messages, handle_tool_errors
+from app.middleware.middleware import trim_messages, handle_tool_errors, limit_web_search_calls
 from langchain_core.runnables import RunnableConfig # type: ignore
 
 logger = get_logger(__name__)
 
 SYSTEM_PROMPT = """You are a helpful assistant.
 Use the available tools to retrieve information, then answer the user's question.
-
+do not search many times, use the tools only when necessary.
+keep the web search to max 3 page fetches and provide answers based on top 3 sources you fetched from web
+dont keep searching web for long time, quickly fetch data from web, get top 3 web pages get text from that and summarise and provide answer fast
+note that your response time is important so provide quick answers and avoid long searches, use the tools only when necessary.
 CRITICAL: Your response MUST be valid HTML only. Do NOT use markdown.
 Do NOT use asterisks (*), pound signs (#), or backticks (`).
 Use ONLY these HTML elements:
@@ -44,16 +47,16 @@ class AgentResponse(BaseModel):
 class AgentService:
     """LangChain agent that selects and calls tools then returns structured output."""
 
-    def __init__(self, model: str = LLM_MAIN_MODEL, temperature: float = 0.7):
+    def __init__(self, model: str = LLM_MAIN_MODEL, temperature: float = 0.1):
         logger.info(f"Initializing AgentService | model={model}")
-        llm = ChatOllama(model=model, temperature=temperature, reasoning=True )
+        llm = ChatOllama(model=model, temperature=temperature, reasoning=True, top_k=5, top_p=0.9, max_tokens=2048)
 
         self.agent = create_agent(
             model=llm,
             tools=[web_search, knowledge_base_search],
             response_format=AgentResponse,
             system_prompt=SYSTEM_PROMPT,
-            middleware=[trim_messages, handle_tool_errors],
+            middleware=[trim_messages, limit_web_search_calls, handle_tool_errors],
         )
         logger.info("AgentService initialized successfully")
 

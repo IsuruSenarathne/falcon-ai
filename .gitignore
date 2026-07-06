@@ -8,3 +8,4 @@ chroma_db/
 # ChromaDB vector stores
 app2/chroma_db/
 app/chroma_db/
+metadata/*
