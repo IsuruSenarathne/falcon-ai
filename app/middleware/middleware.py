@@ -45,7 +45,7 @@ def limit_web_search_calls(request, handler):
         1 for m in messages
         if isinstance(m, ToolMessage) and m.name == "web_search"
     )
-
+    print(f"Web search calls so far: {prior_calls}")
     if prior_calls >= MAX_WEB_SEARCH_CALLS:
         logger.warning(f"web_search limit reached ({MAX_WEB_SEARCH_CALLS}); blocking further search calls")
         return ToolMessage(

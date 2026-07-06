@@ -14,24 +14,21 @@ from langchain_core.runnables import RunnableConfig # type: ignore
 
 logger = get_logger(__name__)
 
-SYSTEM_PROMPT = """You are a helpful assistant.
+SYSTEM_PROMPT = """
+
+You are a helpful assistant.
 Use the available tools to retrieve information, then answer the user's question.
 do not search many times, use the tools only when necessary.
 keep the web search to max 3 page fetches and provide answers based on top 3 sources you fetched from web
 dont keep searching web for long time, quickly fetch data from web, get top 3 web pages get text from that and summarise and provide answer fast
 note that your response time is important so provide quick answers and avoid long searches, use the tools only when necessary.
-CRITICAL: Your response MUST be valid HTML only. Do NOT use markdown.
-Do NOT use asterisks (*), pound signs (#), or backticks (`).
-Use ONLY these HTML elements:
-- <p> for paragraphs
-- <ul><li> for unordered lists
-- <ol><li> for ordered/numbered lists
-- <table><thead><tr><th></th></tr></thead><tbody><tr><td></td></tr></tbody></table> for tabular data
-- <strong> for bold text
-- <br> for line breaks
 
-Example of correct format: <p>The answer is <strong>42</strong>.</p>
-Example of WRONG format: **The answer is 42.**"""
+Always provide your answer in HTML format.
+use the requried HTML tags like <p>, <ul><li>, <ol><li>, <table> for formatting as needed.
+always provide the answer in a well formatted HTML output.
+always check for the format of the answer and make sure it is in HTML format.
+Always check if the answer is clean and human can understnd it easily.
+"""
 
 
 class AgentResponse(BaseModel):
@@ -47,15 +44,15 @@ class AgentResponse(BaseModel):
 class AgentService:
     """LangChain agent that selects and calls tools then returns structured output."""
 
-    def __init__(self, model: str = LLM_MAIN_MODEL, temperature: float = 0.1):
+    def __init__(self, model: str = LLM_MAIN_MODEL, temperature: float = 0.9):
         logger.info(f"Initializing AgentService | model={model}")
         llm = ChatOllama(model=model, temperature=temperature, reasoning=True, top_k=5, top_p=0.9, max_tokens=2048)
 
         self.agent = create_agent(
             model=llm,
             tools=[web_search, knowledge_base_search],
-            response_format=AgentResponse,
             system_prompt=SYSTEM_PROMPT,
+            response_format=AgentResponse,
             middleware=[trim_messages, limit_web_search_calls, handle_tool_errors],
         )
         logger.info("AgentService initialized successfully")
