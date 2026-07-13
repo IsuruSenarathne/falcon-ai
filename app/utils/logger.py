@@ -2,9 +2,20 @@ import logging
 import functools
 import time
 import traceback
+import contextvars
 from typing import Callable, Any, Optional
 from pathlib import Path
-from flask import has_request_context, request
+
+_request_ctx: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "_request_ctx", default=None
+)
+
+
+def set_request_context(*, method: str, path: str, request_id: str) -> None:
+    """Called once per request (by the FastAPI middleware) to make request info
+    available to the logging decorators below, even inside threadpool-executed
+    sync route handlers (contextvars propagate via Starlette's run_in_threadpool)."""
+    _request_ctx.set({"method": method, "path": path, "request_id": request_id})
 
 
 def get_logger(name: str) -> logging.Logger:
@@ -278,26 +289,25 @@ def log_api_call(logger: Optional[logging.Logger] = None) -> Callable:
 
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            if has_request_context():
-                request_id = _get_request_id()
-                logger.debug(
-                    f"[{request_id}] API: {request.method} {request.path} "
-                    f"from {request.remote_addr}"
-                )
+            ctx = _request_ctx.get()
+            if ctx is not None:
+                request_id = ctx["request_id"]
+                method, path = ctx["method"], ctx["path"]
+                logger.debug(f"[{request_id}] API: {method} {path}")
 
                 start_time = time.time()
                 try:
                     result = func(*args, **kwargs)
                     elapsed_ms = (time.time() - start_time) * 1000
                     logger.info(
-                        f"[{request_id}] API: {request.method} {request.path} "
+                        f"[{request_id}] API: {method} {path} "
                         f"completed in {elapsed_ms:.2f}ms"
                     )
                     return result
                 except Exception as e:
                     elapsed_ms = (time.time() - start_time) * 1000
                     logger.error(
-                        f"[{request_id}] API: {request.method} {request.path} "
+                        f"[{request_id}] API: {method} {path} "
                         f"failed after {elapsed_ms:.2f}ms | {str(e)}"
                     )
                     raise
@@ -309,9 +319,10 @@ def log_api_call(logger: Optional[logging.Logger] = None) -> Callable:
 
 
 def _get_request_id() -> str:
-    """Get request ID from Flask context or generate one."""
-    if has_request_context():
-        return request.headers.get('X-Request-ID', request.remote_addr)
+    """Get request ID from the current request context, if any."""
+    ctx = _request_ctx.get()
+    if ctx is not None:
+        return ctx["request_id"]
     return "BACKGROUND"
 
 

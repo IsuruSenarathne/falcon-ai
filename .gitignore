@@ -1,5 +1,6 @@
 .env
-.venv  
+.venv
+.venv3 
 .appenv
 *.pyc
 langchain-env

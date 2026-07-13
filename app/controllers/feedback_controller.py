@@ -1,38 +1,47 @@
-from flask import Blueprint, jsonify, request
+from typing import Optional
+
+from fastapi import APIRouter
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, StrictBool
 
 from app.services.feedback_service import FeedbackService
 from app.utils.logger import get_logger, log_api_call
 
 logger = get_logger(__name__)
-feedback_bp = Blueprint("feedback", __name__)
+feedback_router = APIRouter()
 
 
-@feedback_bp.route("/feedback", methods=["POST"])
+class FeedbackCreateBody(BaseModel):
+    conversation_id: str
+    user_msg_id: str
+    bot_msg_id: str
+    user_question: str
+    bot_answer: str
+    is_positive: StrictBool
+    reason: Optional[str] = None
+
+
+@feedback_router.post("/feedback", status_code=201)
 @log_api_call(logger)
-def submit_feedback():
-    data = request.get_json()
+def submit_feedback(body: FeedbackCreateBody):
+    conversation_id = body.conversation_id.strip()
+    user_msg_id = body.user_msg_id.strip()
+    bot_msg_id = body.bot_msg_id.strip()
+    user_question = body.user_question.strip()
+    bot_answer = body.bot_answer.strip()
+    reason = body.reason.strip() if body.reason else None
 
-    required_fields = ["conversation_id", "user_msg_id", "bot_msg_id", "user_question", "bot_answer", "is_positive"]
-    if not data or not all(field in data for field in required_fields):
-        missing = [f for f in required_fields if f not in (data or {})]
-        return jsonify({"error": f"Missing fields: {', '.join(missing)}"}), 400
+    if not conversation_id or not user_msg_id or not bot_msg_id:
+        return JSONResponse(
+            content={"error": "conversation_id, user_msg_id, and bot_msg_id cannot be empty"},
+            status_code=400,
+        )
 
     try:
-        conversation_id = data.get("conversation_id", "").strip()
-        user_msg_id = data.get("user_msg_id", "").strip()
-        bot_msg_id = data.get("bot_msg_id", "").strip()
-        user_question = data.get("user_question", "").strip()
-        bot_answer = data.get("bot_answer", "").strip()
-        is_positive = data.get("is_positive")
-        reason = data.get("reason", "").strip() if data.get("reason") else None
-
-        if not isinstance(is_positive, bool):
-            return jsonify({"error": "'is_positive' must be a boolean"}), 400
-
-        if not conversation_id or not user_msg_id or not bot_msg_id:
-            return jsonify({"error": "conversation_id, user_msg_id, and bot_msg_id cannot be empty"}), 400
-
-        logger.info(f"Submitting feedback | conversation_id={conversation_id}, user_msg_id={user_msg_id}, bot_msg_id={bot_msg_id}, is_positive={is_positive}, reason={reason}")
+        logger.info(
+            f"Submitting feedback | conversation_id={conversation_id}, user_msg_id={user_msg_id}, "
+            f"bot_msg_id={bot_msg_id}, is_positive={body.is_positive}, reason={reason}"
+        )
 
         feedback = FeedbackService.save_feedback(
             conversation_id=conversation_id,
@@ -40,24 +49,24 @@ def submit_feedback():
             bot_msg_id=bot_msg_id,
             user_question=user_question,
             bot_answer=bot_answer,
-            is_positive=is_positive,
+            is_positive=body.is_positive,
             reason=reason,
         )
 
         logger.info(f"Feedback saved | feedback_id={feedback.feedback_id}")
 
-        return jsonify({
+        return {
             "status": "success",
             "feedback_id": feedback.feedback_id,
             "message": "Feedback submitted successfully",
-        }), 201
+        }
 
     except Exception as e:
         logger.error(f"Error submitting feedback: {str(e)}")
-        return jsonify({"error": str(e), "status": "error"}), 500
+        return JSONResponse(content={"error": str(e), "status": "error"}, status_code=500)
 
 
-@feedback_bp.route("/feedback/<feedback_id>", methods=["GET"])
+@feedback_router.get("/feedback/{feedback_id}")
 @log_api_call(logger)
 def get_feedback(feedback_id: str):
     try:
@@ -66,11 +75,11 @@ def get_feedback(feedback_id: str):
 
         if not feedback:
             logger.warning(f"Feedback not found | feedback_id={feedback_id}")
-            return jsonify({"error": "Feedback not found", "status": "error"}), 404
+            return JSONResponse(content={"error": "Feedback not found", "status": "error"}, status_code=404)
 
         logger.info(f"Retrieved feedback | feedback_id={feedback_id}")
 
-        return jsonify({
+        return {
             "status": "success",
             "feedback": {
                 "feedback_id": feedback.feedback_id,
@@ -83,19 +92,16 @@ def get_feedback(feedback_id: str):
                 "reason": feedback.reason,
                 "created_at": feedback.created_at.isoformat() if feedback.created_at else None,
             }
-        }), 200
+        }
 
     except Exception as e:
         logger.error(f"Error fetching feedback {feedback_id}: {str(e)}")
-        return jsonify({"error": str(e), "status": "error"}), 500
+        return JSONResponse(content={"error": str(e), "status": "error"}, status_code=500)
 
 
-@feedback_bp.route("/conversations/<conversation_id>/feedback", methods=["GET"])
+@feedback_router.get("/conversations/{conversation_id}/feedback")
 @log_api_call(logger)
-def get_conversation_feedback(conversation_id: str):
-    limit = request.args.get("limit", default=100, type=int)
-    offset = request.args.get("offset", default=0, type=int)
-
+def get_conversation_feedback(conversation_id: str, limit: int = 100, offset: int = 0):
     try:
         logger.debug(f"Fetching feedback for conversation | conversation_id={conversation_id}, limit={limit}, offset={offset}")
 
@@ -107,7 +113,7 @@ def get_conversation_feedback(conversation_id: str):
 
         logger.info(f"Retrieved feedback | conversation_id={conversation_id}, count={len(feedbacks)}")
 
-        return jsonify({
+        return {
             "status": "success",
             "conversation_id": conversation_id,
             "feedback_count": len(feedbacks),
@@ -124,14 +130,14 @@ def get_conversation_feedback(conversation_id: str):
                 }
                 for f in feedbacks
             ]
-        }), 200
+        }
 
     except Exception as e:
         logger.error(f"Error fetching feedback for {conversation_id}: {str(e)}")
-        return jsonify({"error": str(e), "status": "error"}), 500
+        return JSONResponse(content={"error": str(e), "status": "error"}, status_code=500)
 
 
-@feedback_bp.route("/conversations/<conversation_id>/feedback/stats", methods=["GET"])
+@feedback_router.get("/conversations/{conversation_id}/feedback/stats")
 @log_api_call(logger)
 def get_feedback_stats(conversation_id: str):
     try:
@@ -141,18 +147,18 @@ def get_feedback_stats(conversation_id: str):
 
         logger.info(f"Retrieved stats | conversation_id={conversation_id}, total={stats['total']}")
 
-        return jsonify({
+        return {
             "status": "success",
             "conversation_id": conversation_id,
             "stats": stats
-        }), 200
+        }
 
     except Exception as e:
         logger.error(f"Error fetching feedback stats for {conversation_id}: {str(e)}")
-        return jsonify({"error": str(e), "status": "error"}), 500
+        return JSONResponse(content={"error": str(e), "status": "error"}, status_code=500)
 
 
-@feedback_bp.route("/feedback/<feedback_id>", methods=["DELETE"])
+@feedback_router.delete("/feedback/{feedback_id}")
 @log_api_call(logger)
 def delete_feedback(feedback_id: str):
     try:
@@ -162,12 +168,12 @@ def delete_feedback(feedback_id: str):
 
         if not deleted:
             logger.warning(f"Feedback not found for delete | feedback_id={feedback_id}")
-            return jsonify({"error": "Feedback not found", "status": "error"}), 404
+            return JSONResponse(content={"error": "Feedback not found", "status": "error"}, status_code=404)
 
         logger.info(f"Deleted feedback | feedback_id={feedback_id}")
 
-        return jsonify({"status": "success", "message": "Feedback deleted successfully"}), 200
+        return {"status": "success", "message": "Feedback deleted successfully"}
 
     except Exception as e:
         logger.error(f"Error deleting feedback {feedback_id}: {str(e)}")
-        return jsonify({"error": str(e), "status": "error"}), 500
+        return JSONResponse(content={"error": str(e), "status": "error"}, status_code=500)

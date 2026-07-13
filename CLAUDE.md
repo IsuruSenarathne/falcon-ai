@@ -1,11 +1,11 @@
 # AINemo App Structure
 
 ## Stack
-Flask 3.0 · SQLAlchemy 2.0 · MySQL (PyMySQL) · LangChain 0.3 · ChromaDB · Ollama (llama3.2:1b + nomic-embed-text)
+FastAPI · SQLAlchemy 2.0 · MySQL (PyMySQL) · LangChain 0.3 · ChromaDB · Ollama (llama3.2:1b + nomic-embed-text)
 
 ## Entry Points
-- `main.py` → `create_app()` → runs on :8080
-- `app/__init__.py` → factory: init CORS, DB, RAGService, register blueprint
+- `main.py` → `create_app()` → served via `uvicorn` on :8080
+- `app/__init__.py` → factory: `lifespan` handler inits DB/vector store/agent, CORS middleware, registers routers
 
 ## File Map
 ```
@@ -14,7 +14,7 @@ app/
   config/database.py       # SQLAlchemy engine, SessionLocal, Base, init_db()
   models/conversation.py   # Conversation, Message ORM; MessageRole/Status enums
   controllers/
-    conversation_controller.py  # Blueprint, all route handlers
+    conversation_controller.py  # APIRouter, all route handlers
   services/
     conversation_service.py     # save_exchange(), CRUD wrappers
     rag_service.py              # RAG pipeline: embed → retrieve → LLM → persist
@@ -51,6 +51,6 @@ app/
 
 ## Conventions
 - Services call repositories; controllers call services
-- DTOs used for request/response shapes (dataclasses)
-- Blueprint registered at `/` with no prefix
+- DTOs used for request/response shapes (dataclasses); request bodies validated via Pydantic models defined in each controller
+- Routers registered at `/` with no prefix
 - HTML-formatted LLM responses (inner HTML only)
