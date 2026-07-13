@@ -120,18 +120,18 @@ def conversation(conversation_id: str):
             logger.error(f"Error updating conversation {conversation_id}: {str(e)}")
             return jsonify({"error": str(e), "status": "error"}), 500
 
-    # DELETE
-    try:
-        logger.debug(f"Deleting conversation | id={conversation_id}")
-        deleted = ConversationService.delete_conversation(conversation_id)
-        if not deleted:
-            logger.warning(f"Conversation not found for delete | id={conversation_id}")
-            return jsonify({"error": "Conversation not found", "status": "error"}), 404
-        logger.info(f"Deleted conversation | id={conversation_id}")
-        return jsonify({"status": "success"}), 200
-    except Exception as e:
-        logger.error(f"Error deleting conversation {conversation_id}: {str(e)}")
-        return jsonify({"error": str(e), "status": "error"}), 500
+    if request.method == "DELETE":
+        try:
+            logger.debug(f"Deleting conversation | id={conversation_id}")
+            deleted = ConversationService.delete_conversation(conversation_id)
+            if not deleted:
+                logger.warning(f"Conversation not found for delete | id={conversation_id}")
+                return jsonify({"error": "Conversation not found", "status": "error"}), 404
+            logger.info(f"Deleted conversation | id={conversation_id}")
+            return jsonify({"status": "success"}), 200
+        except Exception as e:
+            logger.error(f"Error deleting conversation {conversation_id}: {str(e)}")
+            return jsonify({"error": str(e), "status": "error"}), 500
 
 
 @conversation_bp.route("/conversations/<conversation_id>/messages", methods=["GET", "POST"])
