@@ -1,12 +1,17 @@
 """Simple web search service using Brave Search API."""
 import os
+import re
+import time
 import logging
+from pathlib import Path
 from typing import List, Optional
 from bs4 import BeautifulSoup
 import requests
 from app.utils.logger import get_logger, log_execution_time, log_errors
 
 logger = get_logger(__name__)
+
+METADATA_DIR = Path(__file__).parent.parent.parent / "metadata"
 
 
 class SearchService:
@@ -21,6 +26,7 @@ class SearchService:
     def __init__(self):
         self.api_key = os.getenv("BRAVE_API_KEY")
         self.user_agent_index = 0
+        self.api_call_count = 0
 
     @log_execution_time(logger, threshold_ms=100)
     @log_errors(logger)
@@ -43,9 +49,11 @@ class SearchService:
 
         logger.debug(f"Starting web search | query={query[:50]}... | num_results={num_results}")
 
+        self.api_call_count = 0
+
         # Search using Brave API
         search_results = self._brave_search(query, num_results)
-
+        self.api_call_count += 1
         if not search_results:
             logger.warning(f"No search results found for query")
             return []
@@ -54,14 +62,16 @@ class SearchService:
         fetched = []
         for result in search_results:
             content = self._fetch_url_content(result.get("link"))
+            self.api_call_count += 1  # Count each fetch as an API call
             if content:
                 fetched.append({
                     "title": result.get("title"),
                     "link": result.get("link"),
                     "content": content
                 })
+                self._write_fetch_to_file(query, result.get("title"), result.get("link"), content)
 
-        logger.info(f"Web search completed | fetched={len(fetched)} results")
+        logger.info(f"Web search completed | fetched={len(fetched)} results | api_calls={self.api_call_count}")
         return fetched
 
     @log_execution_time(logger, threshold_ms=100)
@@ -132,6 +142,27 @@ class SearchService:
         except Exception as e:
             logger.debug(f"Failed to fetch content | error={str(e)[:50]}")
             return None
+
+    def _write_fetch_to_file(self, query: str, title: str, link: str, content: str) -> None:
+        """Write a single fetch result to its own text file under metadate/."""
+        try:
+            METADATA_DIR.mkdir(parents=True, exist_ok=True)
+
+            slug = re.sub(r"[^a-zA-Z0-9]+", "-", (title or link or "result")).strip("-")[:60] or "result"
+            filename = f"{time.strftime('%Y%m%d-%H%M%S')}_{slug}.txt"
+            file_path = METADATA_DIR / filename
+
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write(f"Query: {query}\n")
+                f.write(f"Title: {title}\n")
+                f.write(f"URL: {link}\n")
+                f.write(f"Fetched: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write(f"{'-'*80}\n")
+                f.write(content)
+
+            logger.debug(f"Fetch result written to file | path={file_path}")
+        except Exception as e:
+            logger.debug(f"Failed to write fetch result to file | error={str(e)[:80]}")
 
     def _get_headers(self) -> dict:
         """Get headers with rotating User-Agent."""

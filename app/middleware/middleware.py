@@ -11,6 +11,7 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 MAX_MESSAGES = int(os.getenv("AGENT_MAX_MESSAGES", "6"))
+MAX_WEB_SEARCH_CALLS = int(os.getenv("AGENT_MAX_WEB_SEARCH_CALLS", "3"))
 
 
 @before_model
@@ -31,6 +32,29 @@ def trim_messages(state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
             *new_messages,
         ]
     }
+
+
+@wrap_tool_call
+def limit_web_search_calls(request, handler):
+    """Block web_search once it has already run MAX_WEB_SEARCH_CALLS times this turn."""
+    if request.tool_call.get("name") != "web_search":
+        return handler(request)
+
+    messages = request.state.get("messages", [])
+    prior_calls = sum(
+        1 for m in messages
+        if isinstance(m, ToolMessage) and m.name == "web_search"
+    )
+    print(f"Web search calls so far: {prior_calls}")
+    if prior_calls >= MAX_WEB_SEARCH_CALLS:
+        logger.warning(f"web_search limit reached ({MAX_WEB_SEARCH_CALLS}); blocking further search calls")
+        return ToolMessage(
+            content="<p>Search limit reached. Answer using the information already gathered.</p>",
+            tool_call_id=request.tool_call["id"],
+            name="web_search",
+        )
+
+    return handler(request)
 
 
 @wrap_tool_call

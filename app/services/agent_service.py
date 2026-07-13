@@ -1,8 +1,9 @@
 """Agent service using LangChain create_agent with tool calling and structured output."""
-from langchain_core.messages import HumanMessage #type: ignore
+import re
+from langchain_core.messages import HumanMessage
+from markdown_it import MarkdownIt
 from pydantic import BaseModel, Field
 from langchain.agents import create_agent
-from langchain.messages import SystemMessage #type: ignore
 from langchain_ollama import ChatOllama
 from app.tools import web_search, knowledge_base_search
 from app.constants.models import LLM_MAIN_MODEL
@@ -10,32 +11,52 @@ from app.dto.conversation_dto import QueryRequest, QueryResponse
 from app.models.conversation import MessageStatus
 from app.services.conversation_service import ConversationService
 from app.utils.logger import get_logger
-from app.middleware.middleware import trim_messages, handle_tool_errors
-from langgraph.checkpoint.mysql.pymysql import PyMySQLSaver # type: ignore
-from app.config.pymysql import get_pymysql_conn
+from app.middleware.middleware import trim_messages, handle_tool_errors, limit_web_search_calls
 from langchain_core.runnables import RunnableConfig # type: ignore
 
 logger = get_logger(__name__)
 
-SYSTEM_PROMPT = SystemMessage(
-    content="""You are a helpful university assistant.
+SYSTEM_PROMPT = """
+
+You are a helpful assistant.
 Use the available tools to retrieve information, then answer the user's question.
+do not search many times, use the tools only when necessary.
+keep the web search to max 3 page fetches and provide answers based on top 3 sources you fetched from web
+dont keep searching web for long time, quickly fetch data from web, get top 3 web pages get text from that and summarise and provide answer fast
+note that your response time is important so provide quick answers and avoid long searches, use the tools only when necessary.
 
-IMPORTANT: Always format your response as HTML using these elements:
-- <p> for paragraphs
-- <ul><li> for unordered lists
-- <ol><li> for ordered/numbered lists
-- <table><thead><tr><th></th></tr></thead><tbody><tr><td></td></tr></tbody></table> for tabular data like course listings
-- <strong> for emphasis on labels or headings
-- <br> for line breaks when needed
+Always provide your answer in HTML format.
+use the requried HTML tags like <p>, <ul><li>, <ol><li>, <table> for formatting as needed.
+always provide the answer in a well formatted HTML output.
+always check for the format of the answer and make sure it is in HTML format.
+Always check if the answer is clean and human can understnd it easily.
 
-Never return plain text. Always wrap content in appropriate HTML tags.""")
+Never use Markdown syntax anywhere in the answer — no "|" table pipes, no "**bold**", no "##" headings,
+no "-" or "*" bullet lists. If you are tempted to write a Markdown table, write an HTML <table> instead.
+Example — do NOT write: "| Rank | University |\\n|---|---|\\n| 1 | Melbourne |"
+Instead write: "<table><tr><th>Rank</th><th>University</th></tr><tr><td>1</td><td>Melbourne</td></tr></table>"
+"""
+
+_MARKDOWN_SIGNATURE = re.compile(r"(\|.+\|.*\n\s*\|?[-:\s|]+\|)|(\*\*[^*\n]+\*\*)|(^#{1,6}\s)", re.MULTILINE)
+_markdown_renderer = MarkdownIt()
+
+
+def _to_html(text: str) -> str:
+    """Convert to HTML if the model ignored instructions and returned raw Markdown."""
+    if text and _MARKDOWN_SIGNATURE.search(text):
+        logger.warning("Model returned Markdown instead of HTML — converting as a fallback")
+        return _markdown_renderer.render(text)
+    return text
 
 
 class AgentResponse(BaseModel):
     """Structured output returned by the agent."""
     answer: str = Field(
-        description="Answer formatted as HTML. Use <p>, <ul><li>, <ol><li>, <table> tags. For course/module data use a <table>. Never return plain text."
+        description=(
+            "Answer formatted as HTML only. Use <p>, <ul><li>, <ol><li>, <table> tags. "
+            "For course/module data use a <table>. Never return plain text or Markdown "
+            "(no '|' tables, no '**bold**', no '#' headings, no '-'/'*' bullet lists)."
+        )
     )
     reasoning: str = Field(
         description="Brief explanation of how you arrived at the answer."
@@ -45,20 +66,16 @@ class AgentResponse(BaseModel):
 class AgentService:
     """LangChain agent that selects and calls tools then returns structured output."""
 
-    def __init__(self, model: str = LLM_MAIN_MODEL, temperature: float = 0.7):
+    def __init__(self, model: str = LLM_MAIN_MODEL, temperature: float = 0.9):
         logger.info(f"Initializing AgentService | model={model}")
-        llm = ChatOllama(model=model, temperature=temperature)
-
-        checkpointer = PyMySQLSaver(get_pymysql_conn())
-        checkpointer.setup()
+        llm = ChatOllama(model=model, temperature=temperature, reasoning=True, top_k=5, top_p=0.9, max_tokens=2048)
 
         self.agent = create_agent(
             model=llm,
             tools=[web_search, knowledge_base_search],
-            response_format=AgentResponse,
             system_prompt=SYSTEM_PROMPT,
-            checkpointer=checkpointer,
-            middleware=[trim_messages, handle_tool_errors],
+            response_format=AgentResponse,
+            middleware=[trim_messages, limit_web_search_calls, handle_tool_errors],
         )
         logger.info("AgentService initialized successfully")
 
@@ -76,17 +93,30 @@ class AgentService:
 
         result = self.agent.invoke({"messages": [HumanMessage(content=message)]}, config)
 
+        # Extract reasoning from the last AI message's additional_kwargs
+        reasoning = ""
+        messages = result.get("messages", [])
+        for msg in reversed(messages):
+            reasoning_content = getattr(msg, "additional_kwargs", {}).get("reasoning_content", "")
+            if reasoning_content:
+                reasoning = reasoning_content
+                logger.debug(f"[thinking] {reasoning}")
+                break
+
+        # Extract answer from structured response or last message content
         structured: AgentResponse = result.get("structured_response")
         if structured:
             logger.debug(f"Structured response received | answer_len={len(structured.answer)}")
-            return structured.answer, structured.reasoning
+            return _to_html(structured.answer), reasoning
 
         logger.warning("No structured_response — extracting from messages")
-        messages = result.get("messages", [])
         for msg in reversed(messages):
-            if hasattr(msg, "content") and msg.content and getattr(msg, "type", "") != "tool":
-                return f"<p>{msg.content}</p>", ""
-        return "<p>No response generated.</p>", ""
+            content = getattr(msg, "content", "")
+            if content and getattr(msg, "type", "") != "tool":
+                answer = content if content.startswith("<") else f"<p>{_to_html(content)}</p>"
+                return answer, reasoning
+
+        return "<p>No response generated.</p>", reasoning
 
     def query(self, req: QueryRequest) -> QueryResponse:
         """Entry point for controllers — runs the agent and persists the exchange to DB."""
