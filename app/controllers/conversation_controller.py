@@ -56,24 +56,19 @@ def query(body: QueryBody, request: Request):
         return JSONResponse(content={"error": str(e), "status": "error"}, status_code=500)
 
 
-@conversation_router.post("/query/stream")
-async def query_stream(body: QueryBody, request: Request):
-    """Server-Sent Events stream of the agent's live thinking + final answer.
+def _sse_stream(agent_service, req: QueryRequest) -> StreamingResponse:
+    """Wrap agent_service.stream_query as an SSE StreamingResponse.
 
     Each SSE `data:` line is a JSON object {"type": ..., "content": ...}. Types:
     "reasoning" (thinking tokens), "tool_start"/"tool_end" (tool activity),
     "final"/"done" (the HTML answer + saved conversation_id), or "error".
     """
-    logger.info(f"Query stream received | user_id={body.user_id}, context_type={body.context_type}")
-    req = QueryRequest.from_json(body.model_dump())
-    agent_service = request.app.state.agent_service
-
     async def event_generator():
         try:
             async for event in agent_service.stream_query(req):
                 yield f"data: {json.dumps(event)}\n\n"
         except Exception as e:
-            logger.error(f"Query stream error: {str(e)}")
+            logger.error(f"Stream error: {str(e)}")
             yield f"data: {json.dumps({'type': 'error', 'content': {'error': str(e), 'status': 'error'}})}\n\n"
 
     return StreamingResponse(
@@ -81,6 +76,14 @@ async def query_stream(body: QueryBody, request: Request):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@conversation_router.post("/query/stream")
+async def query_stream(body: QueryBody, request: Request):
+    """SSE stream for a one-off question (no conversation thread)."""
+    logger.info(f"Query stream received | user_id={body.user_id}, context_type={body.context_type}")
+    req = QueryRequest.from_json(body.model_dump())
+    return _sse_stream(request.app.state.agent_service, req)
 
 
 @conversation_router.post("/conversations")
@@ -200,6 +203,19 @@ def add_message(conversation_id: str, body: QueryBody, request: Request):
     except Exception as e:
         logger.error(f"Error adding message to {conversation_id}: {str(e)}")
         return JSONResponse(content={"error": str(e), "status": "error"}, status_code=500)
+
+
+@conversation_router.post("/conversations/{conversation_id}/messages/stream")
+async def add_message_stream(conversation_id: str, body: QueryBody, request: Request):
+    """SSE stream for a follow-up message within an existing conversation.
+
+    Same event contract as /query/stream. The conversation_id is used as the agent
+    thread_id (memory scope) and the exchange is persisted to this conversation.
+    """
+    logger.info(f"Message stream | conversation_id={conversation_id}, context_type={body.context_type}")
+    session_data = {**body.model_dump(), "session_id": conversation_id}
+    req = QueryRequest.from_json(session_data)
+    return _sse_stream(request.app.state.agent_service, req)
 
 
 @conversation_router.get("/conversations/{conversation_id}/messages/{message_id}")

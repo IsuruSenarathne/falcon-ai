@@ -140,6 +140,14 @@ class AgentService:
         inputs = {"messages": [HumanMessage(content=message)]}
         logger.info(f"Agent astream | context_type={context_type} | thread_id={thread_id} | question={question[:60]}")
 
+        # The final answer can surface in several places depending on how create_agent
+        # realizes structured output (Ollama uses tool-calling): a `structured_response`
+        # on the graph state, tool-call args on the last AI message, or plain content.
+        # Collect candidates during the stream and resolve once at the end.
+        streamed_reasoning: list[str] = []
+        structured = None
+        last_ai_message = None
+
         async for event in self.agent.astream_events(inputs, config):
             kind = event["event"]
 
@@ -147,6 +155,7 @@ class AgentService:
                 chunk = event["data"]["chunk"]
                 reasoning = getattr(chunk, "additional_kwargs", {}).get("reasoning_content")
                 if reasoning:
+                    streamed_reasoning.append(reasoning)
                     yield {"type": "reasoning", "content": reasoning}
                     continue
                 # langchain-core 1.x also normalizes reasoning into typed content blocks
@@ -154,7 +163,13 @@ class AgentService:
                     if isinstance(block, dict) and block.get("type") == "reasoning":
                         text = block.get("reasoning") or block.get("text")
                         if text:
+                            streamed_reasoning.append(text)
                             yield {"type": "reasoning", "content": text}
+
+            elif kind == "on_chat_model_end":
+                msg = self._message_from_event(event["data"].get("output"))
+                if msg is not None:
+                    last_ai_message = msg
 
             elif kind == "on_tool_start":
                 yield {"type": "tool_start", "content": {"name": event.get("name"), "input": event["data"].get("input")}}
@@ -164,15 +179,58 @@ class AgentService:
 
             elif kind == "on_chain_end":
                 output = event["data"].get("output")
-                structured = output.get("structured_response") if isinstance(output, dict) else None
-                if isinstance(structured, AgentResponse):
-                    yield {
-                        "type": "final",
-                        "content": {
-                            "answer": _to_html(structured.answer),
-                            "reasoning": structured.reasoning,
-                        },
-                    }
+                if isinstance(output, dict) and output.get("structured_response") is not None:
+                    structured = output["structured_response"]
+
+        answer, reasoning = self._resolve_final(structured, last_ai_message, "".join(streamed_reasoning))
+        yield {"type": "final", "content": {"answer": answer, "reasoning": reasoning}}
+
+    @staticmethod
+    def _message_from_event(output) -> object | None:
+        """Pull the AIMessage out of an on_chat_model_end payload (message or LLMResult)."""
+        generations = getattr(output, "generations", None)
+        if generations:
+            try:
+                return generations[0][0].message
+            except (IndexError, AttributeError):
+                pass
+        if hasattr(output, "content") or hasattr(output, "tool_calls"):
+            return output
+        return None
+
+    def _resolve_final(self, structured, last_ai_message, streamed_reasoning: str) -> tuple[str, str]:
+        """Resolve the final (answer_html, reasoning) from whichever source is populated."""
+        answer = ""
+        reasoning = ""
+
+        # 1. Structured response (AgentResponse instance or a plain dict)
+        if structured is not None:
+            answer = getattr(structured, "answer", None) or (structured.get("answer") if isinstance(structured, dict) else "") or ""
+            reasoning = getattr(structured, "reasoning", None) or (structured.get("reasoning") if isinstance(structured, dict) else "") or ""
+
+        # 2. Fall back to the final AI message: structured-output tool call, then content
+        if last_ai_message is not None:
+            if not answer:
+                for tc in getattr(last_ai_message, "tool_calls", None) or []:
+                    args = tc.get("args") if isinstance(tc, dict) else None
+                    if isinstance(args, dict) and args.get("answer"):
+                        answer = args["answer"]
+                        reasoning = reasoning or args.get("reasoning", "")
+                        break
+            if not answer:
+                content = getattr(last_ai_message, "content", "")
+                if isinstance(content, str) and content.strip():
+                    answer = content
+            if not reasoning:
+                reasoning = getattr(last_ai_message, "additional_kwargs", {}).get("reasoning_content", "")
+
+        reasoning = reasoning or streamed_reasoning
+        answer = (answer or "").strip()
+        if not answer:
+            return "<p>No response generated.</p>", reasoning
+        if answer.startswith("<"):
+            return _to_html(answer), reasoning
+        return f"<p>{_to_html(answer)}</p>", reasoning
 
     async def stream_query(self, req: QueryRequest) -> AsyncGenerator[dict, None]:
         """Entry point for the streaming controller — forwards live events then persists.
