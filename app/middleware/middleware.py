@@ -4,7 +4,7 @@ from typing import Any
 from langchain.messages import RemoveMessage, ToolMessage #type: ignore
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langchain.agents import AgentState
-from langchain.agents.middleware import before_model, wrap_tool_call #type: ignore
+from langchain.agents.middleware import before_model, AgentMiddleware #type: ignore
 from langgraph.runtime import Runtime
 from app.utils.logger import get_logger
 
@@ -34,37 +34,68 @@ def trim_messages(state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
     }
 
 
-@wrap_tool_call
-def limit_web_search_calls(request, handler):
-    """Block web_search once it has already run MAX_WEB_SEARCH_CALLS times this turn."""
-    if request.tool_call.get("name") != "web_search":
-        return handler(request)
+class LimitWebSearchCalls(AgentMiddleware):
+    """Block web_search once it has already run MAX_WEB_SEARCH_CALLS times this turn.
 
-    messages = request.state.get("messages", [])
-    prior_calls = sum(
-        1 for m in messages
-        if isinstance(m, ToolMessage) and m.name == "web_search"
-    )
-    print(f"Web search calls so far: {prior_calls}")
-    if prior_calls >= MAX_WEB_SEARCH_CALLS:
-        logger.warning(f"web_search limit reached ({MAX_WEB_SEARCH_CALLS}); blocking further search calls")
+    Implements both the sync (`invoke`/`stream`) and async (`ainvoke`/`astream`)
+    tool-call hooks so the agent works from both the blocking and streaming paths.
+    """
+
+    def _limit_reached(self, request) -> "ToolMessage | None":
+        """Return a short-circuit ToolMessage if the limit is hit, else None."""
+        if request.tool_call.get("name") != "web_search":
+            return None
+
+        messages = request.state.get("messages", [])
+        prior_calls = sum(
+            1 for m in messages
+            if isinstance(m, ToolMessage) and m.name == "web_search"
+        )
+        if prior_calls >= MAX_WEB_SEARCH_CALLS:
+            logger.warning(f"web_search limit reached ({MAX_WEB_SEARCH_CALLS}); blocking further search calls")
+            return ToolMessage(
+                content="<p>Search limit reached. Answer using the information already gathered.</p>",
+                tool_call_id=request.tool_call["id"],
+                name="web_search",
+            )
+        return None
+
+    def wrap_tool_call(self, request, handler):
+        blocked = self._limit_reached(request)
+        return blocked if blocked is not None else handler(request)
+
+    async def awrap_tool_call(self, request, handler):
+        blocked = self._limit_reached(request)
+        return blocked if blocked is not None else await handler(request)
+
+
+class HandleToolErrors(AgentMiddleware):
+    """Return a structured error ToolMessage instead of raising on tool failure.
+
+    Provides sync and async variants so tool failures are caught on both the
+    blocking and streaming execution paths.
+    """
+
+    def _error_message(self, request, exc: Exception) -> "ToolMessage":
+        logger.warning(f"Tool '{request.tool_call.get('name', 'unknown')}' failed: {exc}")
         return ToolMessage(
-            content="<p>Search limit reached. Answer using the information already gathered.</p>",
+            content=f"<p>Tool error: {str(exc)}. Please check your input and try again.</p>",
             tool_call_id=request.tool_call["id"],
-            name="web_search",
         )
 
-    return handler(request)
+    def wrap_tool_call(self, request, handler):
+        try:
+            return handler(request)
+        except Exception as e:
+            return self._error_message(request, e)
+
+    async def awrap_tool_call(self, request, handler):
+        try:
+            return await handler(request)
+        except Exception as e:
+            return self._error_message(request, e)
 
 
-@wrap_tool_call
-def handle_tool_errors(request, handler):
-    """Return a structured error ToolMessage instead of raising on tool failure."""
-    try:
-        return handler(request)
-    except Exception as e:
-        logger.warning(f"Tool '{request.tool_call.get('name', 'unknown')}' failed: {e}")
-        return ToolMessage(
-            content=f"<p>Tool error: {str(e)}. Please check your input and try again.</p>",
-            tool_call_id=request.tool_call["id"],
-        )
+# Instances consumed by AgentService's `middleware=[...]` list.
+limit_web_search_calls = LimitWebSearchCalls()
+handle_tool_errors = HandleToolErrors()
