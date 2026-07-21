@@ -1,5 +1,6 @@
 """Agent service using LangChain create_agent with tool calling and structured output."""
 import re
+from typing import AsyncGenerator
 from langchain_core.messages import HumanMessage
 from markdown_it import MarkdownIt
 from pydantic import BaseModel, Field
@@ -117,6 +118,115 @@ class AgentService:
                 return answer, reasoning
 
         return "<p>No response generated.</p>", reasoning
+
+    async def astream(
+        self, question: str, context_type: str = "default", thread_id: str = "default"
+    ) -> AsyncGenerator[dict, None]:
+        """Stream the agent run as event dicts: reasoning tokens, tool activity, final answer.
+
+        Adapted from the OpenAI reasoning example for this stack: the agent is a
+        LangGraph `create_agent`, so we stream `astream_events` rather than the raw
+        model. With ChatOllama(reasoning=True) the thinking arrives on each chunk's
+        `additional_kwargs["reasoning_content"]` (same field the sync path reads).
+        Because the agent has `response_format=AgentResponse`, the answer is produced
+        as structured JSON — we surface it once via a "final" event instead of leaking
+        partial JSON tokens.
+
+        Yields dicts of shape {"type": ..., "content": ...} where type is one of:
+        "reasoning" | "tool_start" | "tool_end" | "final".
+        """
+        config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
+        message = self._build_message(question, context_type)
+        inputs = {"messages": [HumanMessage(content=message)]}
+        logger.info(f"Agent astream | context_type={context_type} | thread_id={thread_id} | question={question[:60]}")
+
+        async for event in self.agent.astream_events(inputs, config):
+            kind = event["event"]
+
+            if kind == "on_chat_model_stream":
+                chunk = event["data"]["chunk"]
+                reasoning = getattr(chunk, "additional_kwargs", {}).get("reasoning_content")
+                if reasoning:
+                    yield {"type": "reasoning", "content": reasoning}
+                    continue
+                # langchain-core 1.x also normalizes reasoning into typed content blocks
+                for block in getattr(chunk, "content_blocks", None) or []:
+                    if isinstance(block, dict) and block.get("type") == "reasoning":
+                        text = block.get("reasoning") or block.get("text")
+                        if text:
+                            yield {"type": "reasoning", "content": text}
+
+            elif kind == "on_tool_start":
+                yield {"type": "tool_start", "content": {"name": event.get("name"), "input": event["data"].get("input")}}
+
+            elif kind == "on_tool_end":
+                yield {"type": "tool_end", "content": {"name": event.get("name")}}
+
+            elif kind == "on_chain_end":
+                output = event["data"].get("output")
+                structured = output.get("structured_response") if isinstance(output, dict) else None
+                if isinstance(structured, AgentResponse):
+                    yield {
+                        "type": "final",
+                        "content": {
+                            "answer": _to_html(structured.answer),
+                            "reasoning": structured.reasoning,
+                        },
+                    }
+
+    async def stream_query(self, req: QueryRequest) -> AsyncGenerator[dict, None]:
+        """Entry point for the streaming controller — forwards live events then persists.
+
+        Yields the same event dicts as `astream`, followed by a terminal "done" (with
+        the saved conversation_id) or "error" event. Mirrors `query()` persistence.
+        """
+        if not req.question or not req.question.strip():
+            raise ValueError("Question cannot be empty")
+
+        final_answer = "<p>No response generated.</p>"
+        final_reasoning = ""
+        try:
+            async for ev in self.astream(req.question, req.context_type, thread_id=req.session_id or "default"):
+                if ev["type"] == "final":
+                    final_answer = ev["content"]["answer"] or final_answer
+                    final_reasoning = ev["content"]["reasoning"] or ""
+                yield ev
+
+            db_answer = self._combine_for_storage(final_answer, final_reasoning)
+            conversation_id, bot_msg = ConversationService.save_exchange(
+                question=req.question,
+                answer=db_answer,
+                status=MessageStatus.SUCCESS,
+                user_id=req.user_id,
+                session_id=req.session_id,
+                response_time=0,
+            )
+            yield {
+                "type": "done",
+                "content": {
+                    "conversation_id": conversation_id,
+                    "question": req.question,
+                    "answer": final_answer,
+                    "reasoning": final_reasoning or None,
+                    "status": "success",
+                    "created_at": bot_msg.created_at.isoformat(),
+                },
+            }
+        except Exception as e:
+            logger.error(f"Agent stream_query failed: {e}")
+            conversation_id, _ = ConversationService.save_exchange(
+                question=req.question,
+                answer=None,
+                status=MessageStatus.ERROR,
+                error=str(e),
+                user_id=req.user_id,
+                session_id=req.session_id,
+                response_time=0,
+            )
+            yield {
+                "type": "error",
+                "content": {"conversation_id": conversation_id, "error": str(e), "status": "error"},
+            }
 
     def query(self, req: QueryRequest) -> QueryResponse:
         """Entry point for controllers — runs the agent and persists the exchange to DB."""

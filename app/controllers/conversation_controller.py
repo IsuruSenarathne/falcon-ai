@@ -1,8 +1,9 @@
+import json
 import uuid
 from typing import Optional
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from app.dto.conversation_dto import QueryRequest
@@ -53,6 +54,33 @@ def query(body: QueryBody, request: Request):
     except Exception as e:
         logger.error(f"Query error: {str(e)}")
         return JSONResponse(content={"error": str(e), "status": "error"}, status_code=500)
+
+
+@conversation_router.post("/query/stream")
+async def query_stream(body: QueryBody, request: Request):
+    """Server-Sent Events stream of the agent's live thinking + final answer.
+
+    Each SSE `data:` line is a JSON object {"type": ..., "content": ...}. Types:
+    "reasoning" (thinking tokens), "tool_start"/"tool_end" (tool activity),
+    "final"/"done" (the HTML answer + saved conversation_id), or "error".
+    """
+    logger.info(f"Query stream received | user_id={body.user_id}, context_type={body.context_type}")
+    req = QueryRequest.from_json(body.model_dump())
+    agent_service = request.app.state.agent_service
+
+    async def event_generator():
+        try:
+            async for event in agent_service.stream_query(req):
+                yield f"data: {json.dumps(event)}\n\n"
+        except Exception as e:
+            logger.error(f"Query stream error: {str(e)}")
+            yield f"data: {json.dumps({'type': 'error', 'content': {'error': str(e), 'status': 'error'}})}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @conversation_router.post("/conversations")
